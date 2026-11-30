@@ -11,6 +11,10 @@ so an answer can show exactly how a result was produced, and returns a dict for 
     cd.suggest_models(11923, target="mitochondria")    # which model fits these data (CIL record or folder)
     cd.predict("images/", model="sbem-mitochondria")   # segment; model by name or CIL ID (50689)
     cd.predict(11923, model=50681)                     # images straight from a Cell Image Library record
+    cd.prepare_images("https://.../volume.mrc", model=50692)   # shrink/enhance for the model; long: plan, start=True
+    cd.prepare_status("volume_shrink5_enh"); cd.predict("volume_shrink5_enh", model=50692)   # long: plan
+    cd.predict("volume_shrink5_enh", model=50692, start=True)   # background, in blocks, one per GPU
+    cd.prediction_status("50692_volume_shrink5_enh"); cd.stop_prediction(...)
     cd.prepare_training("train/images", "train/labels", name="mito")
     cd.train("sbem-mitochondria", "mito", name="mito-ft")             # shows the plan only
     cd.train("sbem-mitochondria", "mito", name="mito-ft", start=True) # starts in the background
@@ -36,7 +40,7 @@ import urllib.request
 
 import numpy as np
 
-LIB_VERSION = 9
+LIB_VERSION = 12
 CDEEP3M2 = os.environ.get("CDEEP3M2", "/opt/cdeep3m2")
 ANYWHERE = os.environ.get("CDEEP3M_ANYWHERE", "/opt/cdeep3m-anywhere")
 FRAMES = ("1fm", "3fm", "5fm")
@@ -159,6 +163,8 @@ def _model_path(name):
 
 
 def _free_gb(path):
+    while path and not os.path.exists(path) and os.path.dirname(path) != path:    # a folder not made yet
+        path = os.path.dirname(path)
     try:
         st = os.statvfs(path)
         return st.f_bavail * st.f_frsize / 1e9
@@ -377,6 +383,8 @@ def models(target=None, imaging=None, include_tests=False):
     for z in zoo:
         px = "%g nm, %s" % (z["pixel_nm"], "%g nm" % z["slice_nm"] if z.get("slice_nm") else "Z not stated") \
             if z.get("pixel_nm") else "not stated"
+        if z.get("input"):
+            px = "works at %g nm%s (zoo page: %s)" % (z["input"]["pixel_nm"], ", enhanced" if z["input"].get("enhance") else "", px)
         here = os.path.isdir(os.path.join(_zoo_dir(), z["name"], "1fm"))
         print("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
             z["name"], z["id"], z["about"], z["imaging"], px, ", ".join(z.get("networks") or []) or "?",
@@ -401,21 +409,33 @@ def models(target=None, imaging=None, include_tests=False):
     return {"pretrained": [z["name"] for z in zoo], "own": own}
 
 
-_IMAGING = {"SBEM": ("scanning electron", "sem", "block"), "TEM": ("transmission electron", "tem", "electron; film"),
+_IMAGING = {"SBEM": ("scanning electron", "sem", "block", "sbem", "sbf", "3view"), "TEM": ("transmission electron", "tem", "electron; film"),
             "electron tomography": ("tomograph",)}
+
+
+def _model_px(z):
+    """The pixel size a model works at: measured in use when known, else the zoo page's."""
+    return (z.get("input") or {}).get("pixel_nm") or z.get("pixel_nm")
 
 
 def _fit(z, pixel_nm=None, imaging=None):
     """How well a pretrained model suits data of this pixel size and imaging: (rating, note)."""
     notes, rating = [], "unknown"
-    if pixel_nm and z.get("pixel_nm"):
-        r = float(pixel_nm) / z["pixel_nm"]
+    mp, inp = _model_px(z), z.get("input") or {}
+    if pixel_nm and mp:
+        r = float(pixel_nm) / mp
         rating = "good" if 1 / 1.5 <= r <= 1.5 else "fair" if 1 / 2.5 <= r <= 2.5 else "poor"
         notes.append("pixels %g nm vs the model's %g nm (%s)" % (
-            pixel_nm, z["pixel_nm"], "similar" if rating == "good" else
+            pixel_nm, mp, "similar" if rating == "good" else
             "the images are %.1f× %s" % (max(r, 1 / r), "coarser" if r > 1 else "finer")))
-    elif z.get("pixel_nm"):
-        notes.append("pixel size of the images not known; the model's is %g nm" % z["pixel_nm"])
+        if r < 1 / 1.5:
+            notes.append("prepare the images with shrink %g to reach it" % round(1 / r, 1))
+    elif mp:
+        notes.append("pixel size of the images not known; the model's is %g nm" % mp)
+    if inp.get("note"):
+        notes.append(inp["note"])
+    if inp.get("enhance"):
+        notes.append("prepare with enhance")
     if imaging:
         im = imaging.lower()
         keys = [k for k, words in _IMAGING.items() if any(w in im for w in words)]
@@ -434,6 +454,9 @@ def _fit(z, pixel_nm=None, imaging=None):
 
 def _data_info(images):
     """(pixel_nm, imaging, label) of the data: from a CIL record's catalog entry, else unknown."""
+    pm = _prepared_meta(images)
+    if pm:
+        return pm.get("pixel_nm"), None, "prepared images %s" % pm["name"]
     if isinstance(images, dict) and images.get("folder"):          # what cil.slices() returned
         if images.get("id") is not None:
             return (images.get("pixel_nm") or [None])[0], images.get("imaging"), "CIL_%s" % images["id"]
@@ -456,7 +479,7 @@ def suggest_models(images=None, target=None, pixel_nm=None, imaging=None):
            and _targets(z, target)]
     order = {"good": 0, "fair": 1, "unknown": 2, "poor": 3}
     ranked = sorted(((z,) + _fit(z, px, im) for z in zoo),
-                    key=lambda t: (order[t[1]], abs((px or t[0].get("pixel_nm") or 1) - (t[0].get("pixel_nm") or 0))))
+                    key=lambda t: (order[t[1]], abs((px or _model_px(t[0]) or 1) - (_model_px(t[0]) or 0))))
     print("## Models for %s\n" % label)
     print("Data: pixel size %s, imaging %s%s.\n" % ("%g nm" % px if px else "not known", im or "not stated",
                                                     ", as recorded in the CIL catalog" if _is_cil(images) else ""))
@@ -558,17 +581,481 @@ def get_model(name, frames=None, calibration_images=None):
     return {"model": name, "folder": d, "frames": fl}
 
 
+# ----------------------------------------------------------------------------- preparing images for a model
+# A model works on images that look like its training images: 8-bit, the same pixel size, similar contrast
+# and noise. prepare_images() converts to 8-bit, shrinks and enhances with CDeep3M-anywhere's own
+# tools/prepare_for_model.py, slice by slice. Volumes in MRC format (.mrc, .rec, .st, .ali) are read one
+# slice at a time, from a file or straight from a web link (HTTP Range requests), so a volume never has
+# to be downloaded or stored whole; only the prepared slices are written.
+MRC_EXT = (".mrc", ".rec", ".st", ".ali", ".map")
+LONG_PREDICTION = 15 * 60         # jobs estimated longer than this show a plan first and then run in the background
+BACKGROUND_NOTE = ("\nThis answer ends here: tell the user it has started and that they can ask how far it is. "
+                   "Do not wait for it or check it again now.")
+MRC_MODES = {0: np.uint8, 1: np.int16, 2: np.float32, 6: np.uint16, 12: np.float16}
+READ_MB_S = {"link": 60.0, "file": 300.0}    # measured: ~60 MB/s in total from cildata to one server
+PREP_S_PER_MPIXEL = 15.0 / 257.6             # measured: 15 s for a 16051 x 16046 slice, 5x shrink + enhancement
+
+
+def _prepared_meta(x):
+    """The plan of prepared images, when x names them (or is what prepare_images returned)."""
+    n = _name(x)
+    if not isinstance(n, str) or os.path.sep in n or os.path.exists(n):
+        return None
+    try:
+        return json.load(open(os.path.join(_prepared_dir(n), "prepared.json")))
+    except (OSError, ValueError):
+        return None
+
+
+def _prepared_dir(name=None):
+    d = os.path.join(_scratch(), "prepared")
+    return os.path.join(d, name) if name else d
+
+
+def _pfm():
+    """CDeep3M-anywhere's tools/prepare_for_model.py, imported as a module."""
+    tools = os.path.join(ANYWHERE, "tools")
+    if not os.path.isfile(os.path.join(tools, "prepare_for_model.py")):
+        raise RuntimeError("this CDeep3M-anywhere has no tools/prepare_for_model.py; it needs a newer "
+                           "ARGUS-NCUVO image (0.4.4 or later)")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import prepare_for_model
+    return prepare_for_model
+
+
+def _is_link(x):
+    return isinstance(x, str) and x.startswith(("http://", "https://"))
+
+
+def _mrc_header(src):
+    """(nx, ny, nz, dtype, data offset, pixel size in nm or None, total bytes) of an MRC file or link."""
+    import struct
+    if _is_link(src):
+        req = urllib.request.Request(src, headers={"Range": "bytes=0-1023", "User-Agent": "cdeep3m-argus"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            h = r.read(1024)
+            cr = r.headers.get("Content-Range", "")
+            if r.status != 206 or "/" not in cr:
+                raise RuntimeError("the server does not send parts of the file (no Range support): %s" % src)
+            total = int(cr.rsplit("/", 1)[1])
+    else:
+        with open(src, "rb") as f:
+            h = f.read(1024)
+        total = os.path.getsize(src)
+    nx, ny, nz, mode = struct.unpack("<4i", h[:16])
+    if not (0 < nx < 1e6 and 0 < ny < 1e6 and 0 < nz < 1e6) or mode not in MRC_MODES:
+        raise ValueError("not an MRC volume this can read (size %s x %s x %s, mode %s): %s" % (nx, ny, nz, mode, src))
+    mx = struct.unpack("<i", h[28:32])[0]
+    cx = struct.unpack("<f", h[40:44])[0]                  # cell size in Angstrom
+    px = cx / mx / 10 if mx > 0 and cx > 0 else None
+    ext = struct.unpack("<i", h[92:96])[0]
+    dt = np.dtype(MRC_MODES[mode]).newbyteorder("<")
+    off = 1024 + ext
+    if total < off + nx * ny * nz * dt.itemsize:
+        raise ValueError("%s is shorter than its header says (%d bytes)" % (src, total))
+    return nx, ny, nz, dt, off, (round(px, 4) if px and px < 1e5 else None), total
+
+
+def _read_mrc_slice(src, k, hdr):
+    """Slice k as a 2-D array, top row first (as IMOD's mrc2tif writes it)."""
+    nx, ny, _, dt, off, _, _ = hdr
+    n = nx * ny * dt.itemsize
+    lo = off + k * n
+    if _is_link(src):
+        buf = bytearray(n)
+        view = memoryview(buf)
+        for attempt in range(5):
+            got = 0
+            try:
+                req = urllib.request.Request(src, headers={"Range": "bytes=%d-%d" % (lo, lo + n - 1),
+                                                           "User-Agent": "cdeep3m-argus"})
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    while got < n:
+                        c = r.read(min(8 << 20, n - got))
+                        if not c:
+                            break
+                        view[got:got + len(c)] = c
+                        got += len(c)
+                if got == n:
+                    break
+            except OSError:
+                pass
+            if attempt == 4:
+                raise IOError("slice %d: read %d of %d bytes from %s" % (k, got, n, src))
+            time.sleep(5 * (attempt + 1))
+        a = np.frombuffer(buf, dtype=dt).reshape(ny, nx)
+    else:
+        a = np.array(np.memmap(src, dtype=dt, mode="r", offset=lo, shape=(ny, nx)))
+    return np.flipud(a)
+
+
+def _short_path(path):
+    """A folder in the project as seen from the notebook's folder (cdeep3m/...), so tables stay narrow."""
+    base = os.path.dirname(_workspace().rstrip("/"))
+    p = os.path.abspath(path)
+    return os.path.relpath(p, base) if p.startswith(base + os.sep) else p
+
+
+def _short_source(src):
+    """A web link as its file name (still a link) and site, so a report table is not stretched by a long URL."""
+    if _is_link(src):
+        from urllib.parse import urlparse
+        u = urlparse(src)
+        return "[%s](%s) on %s" % (os.path.basename(u.path) or u.netloc, src, u.netloc)
+    return src
+
+
+def _slice_list(spec, n):
+    """slices=None (all), a list of numbers, or a text such as "0-31" or "0,5,10-12"."""
+    if spec is None:
+        return list(range(n))
+    if isinstance(spec, int):
+        spec = [spec]
+    if isinstance(spec, str):
+        out = []
+        for part in spec.replace(" ", "").split(","):
+            if "-" in part:
+                a, b = part.split("-")
+                out += range(int(a), int(b) + 1)
+            elif part:
+                out.append(int(part))
+        spec = out
+    bad = [k for k in spec if not 0 <= int(k) < n]
+    if bad:
+        raise ValueError("slice numbers must be 0..%d; got %s" % (n - 1, bad[:5]))
+    return sorted(set(int(k) for k in spec))
+
+
+def _source_info(source):
+    """What prepare_images will read: kind, items (slice numbers or files), size of one item, etc."""
+    if _is_cil(source):
+        source = _cil().slices(source)
+        if not source.get("ready"):
+            raise RuntimeError("the record's images are large; confirm their download with the cil skill first")
+    if isinstance(source, dict) and source.get("folder"):
+        source = source["folder"]
+    source = str(source)
+    if _is_link(source) or source.lower().endswith(MRC_EXT):
+        hdr = _mrc_header(source)
+        nx, ny, nz, dt, _, px, total = hdr
+        return {"kind": "mrc", "where": "link" if _is_link(source) else "file", "source": source, "count": nz,
+                "width": nx, "height": ny, "bytes_per_slice": nx * ny * dt.itemsize, "dtype": str(dt.type.__name__),
+                "pixel_nm": px, "total_bytes": total, "header": hdr}
+    files = _check_folder(source, "preparation")
+    from PIL import Image
+    with Image.open(files[0]) as im:
+        w, h = im.size
+    return {"kind": "images", "where": "file", "source": os.path.abspath(source), "count": len(files), "files": files,
+            "width": w, "height": h, "bytes_per_slice": os.path.getsize(files[0]), "dtype": None, "pixel_nm": None,
+            "total_bytes": sum(os.path.getsize(f) for f in files)}
+
+
+def _avail_memory():
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            lim = open(path).read().strip()
+            if lim != "max" and int(lim) < 1 << 60:
+                used = 0
+                for u in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+                    if os.path.exists(u):
+                        used = int(open(u).read())
+                        break
+                return int(lim) - used
+        except (OSError, ValueError):
+            pass
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 8 << 30
+
+
+def _prep_jobs(info, jobs=None):
+    """Slices prepared at once: limited by CPUs and memory (a slice needs about 7x its raw size while
+    it is converted; measured 3.7 GB for a 515 MB slice) and at most 4."""
+    if jobs:
+        return max(1, int(jobs))
+    per = 7.2 * info["width"] * info["height"] * 2
+    return max(1, min(4, cpu_count(), int(0.8 * _avail_memory() // per)))
+
+
+def _prep_estimate(info, n, shrink, enhance, jobs):
+    mpx = info["width"] * info["height"] / 1e6
+    work = mpx * PREP_S_PER_MPIXEL * (1.0 if enhance else 0.3)
+    read = info["bytes_per_slice"] / 1e6 / READ_MB_S[info["where"]]   # slices read at once share the bandwidth
+    return n * (read + work / jobs)
+
+
+def _out_name(info, k, nz_digits):
+    if info["kind"] == "mrc":
+        return "slice.%0*d.tif" % (nz_digits, k)
+    return os.path.splitext(os.path.basename(info["files"][k]))[0] + ".tif"
+
+
+def _prepare_one(source, kind, k, file_path, hdr, dst, shrink, enhance):
+    """Read, convert and write one slice (runs in a worker process)."""
+    import cv2
+    pfm = _pfm()
+    t = time.time()
+    if kind == "mrc":
+        a = _read_mrc_slice(source, k, hdr)
+    else:
+        a = cv2.imread(file_path, cv2.IMREAD_UNCHANGED)
+        if a is None:
+            raise IOError("cannot read %s" % file_path)
+        if a.ndim == 3:
+            a = cv2.cvtColor(a[:, :, :3], cv2.COLOR_BGR2GRAY)
+    lo, hi = float(a.min()), float(a.max())
+    b = pfm.to_8bit(a)
+    del a
+    if shrink != 1:
+        b = cv2.resize(b, (round(b.shape[1] / shrink), round(b.shape[0] / shrink)), interpolation=cv2.INTER_AREA)
+    sigma = None
+    if enhance:
+        b, sigma = pfm.enhance(b)
+    tmp = os.path.join(os.path.dirname(dst), ".part", os.path.basename(dst))     # not seen as a slice until complete
+    os.makedirs(os.path.dirname(tmp), exist_ok=True)
+    cv2.imwrite(tmp, b)
+    os.replace(tmp, dst)
+    return {"slice": k, "file": os.path.basename(dst), "raw_min": lo, "raw_max": hi,
+            "noise_sigma": None if sigma is None else round(float(sigma), 4), "seconds": round(time.time() - t, 1)}
+
+
+def _run_prepare_job(out):
+    """The preparation itself, from the plan in <out>/prepared.json; skips slices already written."""
+    from joblib import Parallel, delayed
+    meta = json.load(open(os.path.join(out, "prepared.json")))
+    info = _source_info(meta["source"])
+    hdr = info.get("header")
+    digits = max(3, len(str(info["count"] - 1)))
+    todo = [k for k in meta["slices"] if not os.path.exists(os.path.join(out, _out_name(info, k, digits)))]
+    log = os.path.join(out, "slices.jsonl")
+    with open(log, "a") as f:
+        res = Parallel(n_jobs=min(meta["jobs"], max(1, len(todo))), return_as="generator_unordered")(
+            delayed(_prepare_one)(info["source"], info["kind"], k, info["files"][k] if info["kind"] != "mrc" else None,
+                                  hdr, os.path.join(out, _out_name(info, k, digits)), meta["shrink"], meta["enhance"])
+            for k in todo)
+        for r in res:
+            f.write(json.dumps(r) + "\n")
+            f.flush()
+    shutil.rmtree(os.path.join(out, ".part"), ignore_errors=True)
+    open(os.path.join(out, "DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def _prepare_state(name):
+    out = _prepared_dir(name)
+    try:
+        meta = json.load(open(os.path.join(out, "prepared.json")))
+    except (OSError, ValueError):
+        raise FileNotFoundError("no prepared images %r in %s" % (name, _prepared_dir()))
+    done = sorted(f for f in os.listdir(out) if f.lower().endswith(".tif"))
+    rows = []
+    try:
+        rows = [json.loads(l) for l in open(os.path.join(out, "slices.jsonl")) if l.strip()]
+    except (OSError, ValueError):
+        pass
+    finished = os.path.exists(os.path.join(out, "DONE")) and len(done) >= len(meta["slices"])
+    running = _alive(meta.get("pid"), b"--prepare-job")
+    return out, meta, done, rows, finished, running
+
+
+def _for_model(model, px):
+    """(shrink, enhance, note) that bring images of pixel size px to what a model works at."""
+    z = ZOO.get(_model_key(model))
+    if z is None:
+        raise ValueError("unknown pretrained model %r; models() lists them" % model)
+    mp, inp = _model_px(z), z.get("input") or {}
+    enhance = bool(inp.get("enhance"))
+    if not mp:
+        return 1.0, enhance, "the model's pixel size is not known, so the size is kept"
+    if not px:
+        raise ValueError("the pixel size of these images is not recorded; pass pixel_nm=... (the user's value) "
+                         "or shrink=... to prepare them for %s (it works at %g nm)" % (z["name"], mp))
+    r = mp / float(px)
+    if r <= 1.5:
+        return 1.0, enhance, "%g nm images and the model's %g nm are close enough to keep the size%s%s" % (
+            px, mp, "" if r >= 1 / 1.5 else " (the images are coarser; they are not enlarged)",
+            "; enhanced as its training images were" if enhance else "")
+    return round(r, 2), enhance, "%g nm images shrunk %g times to the model's %g nm%s" % (
+        px, round(r, 2), mp, ", enhanced as its training images were" if enhance else "")
+
+
+def prepare_images(source, name=None, model=None, shrink=None, enhance=None, slices=None, jobs=None, start=False,
+                   pixel_nm=None):
+    """Make images fit a model: 8-bit, shrunk to the pixel size the model works at and, when it was trained on
+    enhanced images, enhanced (contrast stretch, denoising). With model=..., shrink and enhance are chosen from the
+    images' pixel size (recorded in an MRC file, or pixel_nm=...) and the model's catalog entry; shrink= and
+    enhance= set them directly. source: a folder or image, a CIL record, or an MRC volume (file or web link; read
+    slice by slice, never downloaded whole). slices: e.g. "0-7" or [0, 5, 10]. Jobs estimated to take more than
+    15 minutes show a plan; start=True then runs them in the background. Running it again with the same name
+    continues where it stopped."""
+    info = _source_info(source)
+    ks = _slice_list(slices, info["count"])
+    if pixel_nm:
+        info["pixel_nm"] = float(pixel_nm)
+    chosen = None
+    if model is not None:
+        ms, me, chosen = _for_model(model, info["pixel_nm"])
+        shrink = ms if shrink is None else shrink
+        enhance = me if enhance is None else enhance
+    shrink = float(1 if shrink is None else shrink)
+    enhance = bool(enhance)
+    if shrink <= 0:
+        raise ValueError("shrink must be positive (1 = keep the size)")
+    if not name:
+        base = os.path.splitext(os.path.basename(info["source"].rstrip("/")))[0] or "images"
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", base) + ("_shrink%g" % shrink if shrink != 1 else "") + ("_enh" if enhance else "")
+    out = _prepared_dir(name)
+    jobs = _prep_jobs(info, jobs)
+    read_bytes = info["bytes_per_slice"] * len(ks)
+    w2, h2 = round(info["width"] / shrink), round(info["height"] / shrink)
+    out_bytes = w2 * h2 * len(ks)
+    est = _prep_estimate(info, len(ks), shrink, enhance, jobs)
+    large = est > LONG_PREDICTION
+    px = info["pixel_nm"]
+    prev = None
+    try:
+        prev = json.load(open(os.path.join(out, "prepared.json")))
+    except (OSError, ValueError):
+        pass
+    if prev and _alive(prev.get("pid"), b"--prepare-job"):
+        print("## Preparing images: %s\n\nThis preparation is already running (process %s); ask how far it is "
+              "at any time." % (name, prev["pid"]))
+        return {"name": name, "running": True}
+    if prev and (prev["source"] != info["source"] or prev["shrink"] != shrink or prev["enhance"] != bool(enhance)):
+        raise ValueError("prepared images %r already exist with other settings (source %s, shrink %g, enhance %s); "
+                         "choose another name" % (name, _short_source(prev["source"]), prev["shrink"], prev["enhance"]))
+    done = [k for k in ks if os.path.exists(os.path.join(out, _out_name(info, k, max(3, len(str(info["count"] - 1))))))]
+    print("## Preparing images%s: %s\n" % (": plan" if large and not start else "", name))
+    print("**Settings used**\n")
+    print("| Setting | Value | Meaning |\n|---|---|---|")
+    print("| source | %s | %s |" % (_short_source(info["source"]), "MRC volume, read slice by slice from the %s" % info["where"]
+                                    if info["kind"] == "mrc" else "folder of images"))
+    print("| slices | %s of %d | which slices are prepared |" % (
+        "all %d" % len(ks) if len(ks) == info["count"] else "%d (%s)" % (len(ks), _ranges(ks)), info["count"]))
+    print("| shrink | %g | images are made %g times smaller in each direction (area averaging) |" % (shrink, shrink))
+    print("| enhance | %s | contrast stretch, denoising, contrast stretch, as for CDeep3M's \"enhanced\" training data |"
+          % ("yes" if enhance else "no"))
+    print("| jobs | %d | slices prepared at once (limited by CPUs and memory) |" % jobs)
+    if chosen:
+        print("\nShrink and enhance chosen for the model %s: %s." % (_model_key(model), chosen))
+    print("\n| | Input | Prepared |\n|---|---|---|")
+    print("| Size per slice | %d x %d%s | %d x %d, 8-bit |" % (info["width"], info["height"],
+                                                             ", %s" % info["dtype"] if info["dtype"] else "", w2, h2))
+    print("| Pixel size | %s | %s |" % ("%g nm (as recorded in the file)" % px if px else "not recorded",
+                                        "%g nm" % round(px * shrink, 3) if px else "—"))
+    print("| Data | %s to read | %s to write, in the temporary folder (%.0f GB free) |" % (
+        _size(read_bytes), _size(out_bytes), _free_gb(_scratch())))
+    print("\nEstimated time: about %s%s." % (_fmt_time(est), ", mostly reading over the network" if info["where"] == "link" else ""))
+    if done:
+        print("%d of these slices are already prepared and are skipped." % len(done))
+    if out_bytes * 1.2 > _free_gb(_scratch()) * 1e9:
+        print("\nNot enough space in the temporary folder for the prepared slices; nothing was started.")
+        return {"name": name, "started": False, "reason": "space"}
+    if large and not start:
+        print("\nNothing has started yet; the preparation starts only when the user confirms. It runs in the "
+              "background and can be followed by asking how far it is.")
+        return {"name": name, "started": False, "estimated_seconds": est}
+    _pfm()                                                   # fail now, not in the background
+    os.makedirs(out, exist_ok=True)
+    meta = {"name": name, "source": info["source"], "kind": info["kind"], "slices": ks, "count": info["count"],
+            "shrink": shrink, "enhance": bool(enhance), "jobs": jobs, "pixel_nm_input": px,
+            "pixel_nm": round(px * shrink, 4) if px else None, "width": w2, "height": h2,
+            "estimated_seconds": round(est), "started": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": None}
+    if os.path.exists(os.path.join(out, "DONE")):
+        os.remove(os.path.join(out, "DONE"))
+    json.dump(meta, open(os.path.join(out, "prepared.json"), "w"), indent=1)
+    here = os.path.dirname(os.path.abspath(__file__))
+    cmd = [sys.executable, os.path.join(here, "cdeep3m_lib.py"), "--prepare-job", out]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([here, os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep))
+    t0 = time.time()
+    if large:
+        p = subprocess.Popen(cmd, start_new_session=True, stdout=open(os.path.join(out, "job.log"), "a"),
+                             stderr=subprocess.STDOUT, env=env)
+        meta["pid"] = p.pid
+        json.dump(meta, open(os.path.join(out, "prepared.json"), "w"), indent=1)
+        print("\nStarted in the background (process %d). Name: `%s`. It keeps running between questions; ask how "
+              "far the preparation is at any time. If it stops, the same request continues where it stopped."
+              % (p.pid, name))
+        print(BACKGROUND_NOTE)
+        return {"name": name, "started": True, "pid": p.pid, "folder": out}
+    rc = _run(cmd, os.path.join(out, "job.log"), env=env)
+    if rc != 0:
+        raise RuntimeError("preparation failed:\n%s" % _tail(os.path.join(out, "job.log")))
+    return prepare_status(name, _took=time.time() - t0)
+
+
+def _ranges(ks):
+    out, i = [], 0
+    while i < len(ks):
+        j = i
+        while j + 1 < len(ks) and ks[j + 1] == ks[j] + 1:
+            j += 1
+        out.append("%d" % ks[i] if i == j else "%d-%d" % (ks[i], ks[j]))
+        i = j + 1
+    return ", ".join(out) if len(out) <= 6 else ", ".join(out[:6]) + ", …"
+
+
+def prepare_status(name, _took=None):
+    """How far a preparation is: slices done, speed, time left; and, when finished, what was made."""
+    name = _name(name)
+    out, meta, done, rows, finished, running = _prepare_state(name)
+    n = len(meta["slices"])
+    state = "finished" if finished else "running" if running else "stopped (the same request continues it)"
+    print("## Prepared images: %s — %s\n" % (name, state))
+    print("| | |\n|---|---|")
+    print("| Slices prepared | %d of %d |" % (min(len(done), n), n))
+    print("| Size | %d x %d, 8-bit%s |" % (meta["width"], meta["height"],
+                                           ", %g nm pixels" % meta["pixel_nm"] if meta.get("pixel_nm") else ""))
+    print("| Shrink, enhance | %g, %s |" % (meta["shrink"], "yes" if meta["enhance"] else "no"))
+    print("| Folder (temporary) | `%s`, %s |" % (out, _size(_du(out))))
+    if rows:
+        secs = [r["seconds"] for r in rows]
+        print("| Time per slice | %.1f s on average, %d at once |" % (sum(secs) / len(secs), meta["jobs"]))
+        sig = [r["noise_sigma"] for r in rows if r.get("noise_sigma") is not None]
+        if sig:
+            print("| Noise estimate before denoising | %.3f to %.3f |" % (min(sig), max(sig)))
+    if _took is not None:
+        print("| Time | %s |" % _fmt_time(_took))
+    elif running and rows:
+        el = time.time() - time.mktime(time.strptime(meta["started"], "%Y-%m-%d %H:%M:%S"))
+        rate = len(rows) / max(el, 1)
+        print("| Time left | about %s |" % _fmt_time((n - len(done)) / max(rate, 1e-9)))
+    if not finished and not running:
+        err = _tail(os.path.join(out, "job.log"), 5).strip()
+        if err:
+            print("\nLast lines of its log:\n\n```\n%s\n```" % err)
+    if finished:
+        print("\nTo segment them, pass the name `%s` as the images." % name)
+    return {"name": name, "finished": finished, "running": running, "folder": out, "done": len(done), "slices": n,
+            "pixel_nm": meta.get("pixel_nm")}
+
+
 # ----------------------------------------------------------------------------- prediction
 def _stamp():
     return time.strftime("%Y%m%d-%H%M%S")
 
 
-def predict(images, model="sbem-mitochondria", name=None, **overrides):
-    """Segment the images in a folder (or one image). Settings: frames, augspeed, device, precision, threshold."""
+def predict(images, model="sbem-mitochondria", name=None, start=False, gpus=None, block=None, keep=None, to=None,
+            **overrides):
+    """Segment the images in a folder (or one image, prepared images, a CIL record). Settings: frames, augspeed,
+    device, precision, threshold. A prediction expected to take more than 15 minutes shows a plan; start=True
+    then runs it in the background in blocks of slices (gpus: how many GPUs or which; keep: which results to
+    save, default probability and mask; to: another folder for the results)."""
     model = _model_key(model)
     s = _effective(overrides)
     px, imaging, source = _data_info(images)
-    if isinstance(images, dict) and images.get("folder"):
+    pm = _prepared_meta(images)
+    if pm:
+        out_, _, done_, _, finished_, _ = _prepare_state(pm["name"])
+        if not finished_:
+            raise RuntimeError("prepared images %r are not finished (%d of %d slices); ask how far the preparation is"
+                               % (pm["name"], len(done_), len(pm["slices"])))
+        images = out_
+    elif isinstance(images, dict) and images.get("folder"):
         images = images["folder"]
     elif _is_cil(images):
         got = _cil().slices(images)
@@ -576,6 +1063,13 @@ def predict(images, model="sbem-mitochondria", name=None, **overrides):
             return {"name": None, "ready": False, "reason": "the record's images are large; confirm the download first"}
         images = got["folder"]
     files = _check_folder(images, "prediction")
+    est, _ = _predict_estimate(files, s, _workers(s, gpus))
+    if est > LONG_PREDICTION or start or to or block:
+        if not name:
+            src = pm["name"] if pm else os.path.basename(os.path.abspath(images).rstrip("/"))
+            name = "%s_%s" % (model, re.sub(r"[^A-Za-z0-9_.-]+", "_", src))
+        return _predict_long(images, files, model, name, s, source if source != str(images) else images, px, imaging,
+                             start, gpus, block, keep, to)
     name = name or "%s_%s" % (model, _stamp())
     gpu = _gpu()
     print("## Prediction: %s\n" % name)
@@ -657,6 +1151,353 @@ def _prediction_folder(prediction):
     if not os.path.isdir(d):
         raise FileNotFoundError("no prediction %r in %s" % (prediction, os.path.dirname(d)))
     return d
+
+
+# ----------------------------------------------------------------------------- long predictions, in blocks
+# A prediction expected to take longer than LONG_PREDICTION runs in the background, split into blocks of
+# slices. Each block is one runprediction.sh run; its results go straight to the result folder, so a
+# block that finished is never redone: after a stop or a pod restart the same request continues with the
+# blocks still missing. With several GPUs, one block runs per GPU at a time. 3fm and 5fm look at
+# neighbouring slices, so their blocks read 2 extra slices on each side and keep only their own.
+SEC_PER_MPIXEL_VARIANT = {"gpu": 0.78, "cpu": 11.8}   # measured: Tesla P100 (Willy, 0.5 s per tile and variant);
+                                                      # CPU pod, 740 s for one 7.8-Mpixel image with 1fm (8 variants)
+BYTES_PER_PIXEL = {"probability": 0.5, "mask": 0.05, "overlay": 2.0}   # rough PNG sizes, for the space check
+KEEP_ALL = ("probability", "mask", "overlay")
+
+
+def _variants(frame, augspeed):
+    base = 8 if frame == "1fm" else 16
+    return 1 if int(augspeed) == 10 else max(1, base // int(augspeed))
+
+
+def _vulkan_gpus():
+    """[(Vulkan index, name)] of the discrete GPUs ncnn can use (asked in a separate process)."""
+    code = ("import json, ncnn\nout = []\nfor i in range(ncnn.get_gpu_count()):\n"
+            "    g = ncnn.get_gpu_info(i)\n    n = g.device_name() if hasattr(g, 'device_name') else 'GPU %d' % i\n"
+            "    out.append([i, n, g.type()])\nprint(json.dumps(out))")
+    try:
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        return [(i, n) for i, n, t in json.loads(r.stdout.strip().splitlines()[-1]) if t == 0]
+    except Exception:
+        return []
+
+
+def _workers(s, gpus=None):
+    """The devices blocks run on: one entry per GPU, or the CPU once."""
+    if s["device"] != "cpu":
+        found = _vulkan_gpus()
+        if gpus is not None:
+            want = list(range(int(gpus))) if isinstance(gpus, int) else [int(g) for g in gpus]
+            found = [g for k, g in enumerate(found) if k in want]
+        if found:
+            return [{"device": "vulkan", "gpu": i, "label": "%s (GPU %d)" % (n, k)} for k, (i, n) in enumerate(found)]
+        if s["device"] == "gpu":
+            raise RuntimeError("no GPU found for device=gpu")
+    n = int(os.environ.get("CDEEP3M_CPU_WORKERS", "1"))
+    return [{"device": "cpu", "gpu": 0, "label": "CPU"} for _ in range(n)]
+
+
+def _predict_estimate(files, s, workers):
+    from PIL import Image
+    with Image.open(files[0]) as im:
+        mpx = im.size[0] * im.size[1] / 1e6
+    kind = "cpu" if workers[0]["device"] == "cpu" else "gpu"
+    per_slice = mpx * sum(_variants(f, s["augspeed"]) for f in s["frames"]) * SEC_PER_MPIXEL_VARIANT[kind]
+    return per_slice * len(files) / len(workers), mpx
+
+
+def _blocks(n, nworkers, block=None):
+    if not block:
+        block = max(8, min(64, -(-n // (4 * nworkers))))
+    return [(a, min(n, a + int(block))) for a in range(0, n, int(block))]
+
+
+def _digits(n):
+    return max(4, len(str(n)))
+
+
+def _block_done(out, a, b, n):
+    return all(os.path.exists(os.path.join(out, "probability", "Segmented_%0*d.png" % (_digits(n), i + 1)))
+               for i in range(a, b))
+
+
+def _job_file(out):
+    return os.path.join(out, "prediction_job.json")
+
+
+def _predict_long(images, files, model, name, s, source, px, imaging, start, gpus, block, keep, to):
+    keep = tuple(keep) if keep else ("probability", "mask")
+    bad = [k for k in keep if k not in KEEP_ALL]
+    if bad or "probability" not in keep:
+        raise ValueError("keep must include 'probability' and may add 'mask' and 'overlay'")
+    workers = _workers(s, gpus)
+    est, mpx = _predict_estimate(files, s, workers)
+    n = len(files)
+    blocks = _blocks(n, len(workers), block)
+    ctx = 2 if any(f in ("3fm", "5fm") for f in s["frames"]) else 0
+    if ctx:
+        est *= 1 + 2.0 * ctx / max(1, blocks[0][1] - blocks[0][0])
+    out = os.path.join(to or os.path.join(_workspace(), "predictions"), name)
+    need = sum(BYTES_PER_PIXEL[k] for k in keep) * mpx * 1e6 * n
+    have = _du(out) if os.path.isdir(out) else 0
+    free = _free_gb(out) * 1e9
+    job = None
+    try:
+        job = json.load(open(_job_file(out)))
+    except (OSError, ValueError):
+        pass
+    print("## Prediction%s: %s\n" % (": plan" if not start else "", name))
+    print("**Settings used**\n")
+    print(_settings_table(dict(s, model=model, images=source), ["model", "images", "frames", "augspeed", "device",
+                                                                "precision", "threshold"]))
+    if model in ZOO and (px or imaging):
+        rating, note = _fit(ZOO[model], px, imaging)
+        print("\nModel fit for these images: **%s** (%s)." % (rating, note))
+    print("\n| | |\n|---|---|")
+    print("| Images | %d, %.1f Mpixel each |" % (n, mpx))
+    print("| Runs on | %s |" % (", ".join(w["label"] for w in workers) if workers[0]["device"] != "cpu" else "the CPU"))
+    print("| Blocks | %d of up to %d slices%s, one per %s at a time; finished blocks are kept |" % (
+        len(blocks), blocks[0][1] - blocks[0][0], " (each also reads %d neighbouring slices on each side)" % ctx if ctx else "",
+        "GPU" if workers[0]["device"] != "cpu" else "run"))
+    print("| Estimated time | about %s |" % _fmt_time(est))
+    print("| Results | `%s`: %s, about %s |" % (_short_path(out), ", ".join(keep), _size(need)))
+    print("| Space there | %.1f GB free |" % (free / 1e9))
+    if job and _alive(job.get("pid"), b"--predict-job"):
+        print("\nThis prediction is already running (process %s); ask how far it is at any time." % job["pid"])
+        return {"name": name, "running": True}
+    if job and (job["model"] != model or job["frames"] != s["frames"] or int(job["augspeed"]) != int(s["augspeed"])
+                or job["n"] != n or job["images"] != os.path.abspath(images)):
+        raise ValueError("a prediction named %r already exists with other images or settings; choose another name" % name)
+    done = sum(1 for a, b in blocks if job and _block_done(out, a, b, n))
+    if done:
+        print("\n%d of the %d blocks %s already finished and %s skipped." % (done, len(blocks), *(("is", "is") if done == 1 else ("are", "are"))))
+    if need - have > free * 0.95:
+        print("\nNot enough space for the results; nothing was started. Free space, keep less (keep=...), or "
+              "write them elsewhere (to=...).")
+        return {"name": name, "started": False, "reason": "space", "bytes_needed": need}
+    if not start:
+        print("\nNothing has started yet; the prediction starts only when the user confirms. It runs in the "
+              "background, block by block, and can be followed by asking how far it is.")
+        return {"name": name, "started": False, "estimated_seconds": est}
+    get_model(model, frames=s["frames"])
+    os.makedirs(os.path.join(out, "probability"), exist_ok=True)
+    job = {"name": name, "model": model, "model_path": _model_path(model), "images": os.path.abspath(images),
+           "source": source, "files": [os.path.abspath(f) for f in files], "n": n, "frames": s["frames"],
+           "augspeed": s["augspeed"], "device": s["device"], "precision": s["precision"], "threshold": s["threshold"],
+           "keep": list(keep), "workers": workers, "blocks": blocks, "context": ctx, "out": out,
+           "estimated_seconds": round(est), "started": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": None,
+           "pixel_nm": px}
+    for f in ("FINISHED", "STOP"):
+        if os.path.exists(os.path.join(out, f)):
+            os.remove(os.path.join(out, f))
+    json.dump(job, open(_job_file(out), "w"), indent=1)
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([here, os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep))
+    if s["precision"] != "auto":
+        env["NCNN_PRECISION"] = s["precision"]
+    wd = os.path.join(_scratch(), "predict", name)
+    os.makedirs(wd, exist_ok=True)
+    p = subprocess.Popen([sys.executable, os.path.join(here, "cdeep3m_lib.py"), "--predict-job", out],
+                         start_new_session=True, stdout=open(os.path.join(wd, "job.log"), "a"),
+                         stderr=subprocess.STDOUT, env=env)
+    job["pid"] = p.pid
+    json.dump(job, open(_job_file(out), "w"), indent=1)
+    print("\nStarted in the background (process %d). Prediction name: `%s`. It keeps running between questions; "
+          "ask how far it is at any time. If it stops, the same request continues with the blocks still missing."
+          % (p.pid, name))
+    print(BACKGROUND_NOTE)
+    return {"name": name, "started": True, "pid": p.pid, "folder": out}
+
+
+def _run_block(job, a, b, worker):
+    """One block: link its slices (with context) into a folder, run runprediction.sh, keep its own slices."""
+    n, ctx, out = job["n"], job["context"], job["out"]
+    lo, hi = max(0, a - ctx), min(n, b + ctx)
+    wd = os.path.join(_scratch(), "predict", job["name"], "block_%05d" % a)
+    shutil.rmtree(wd, ignore_errors=True)
+    inp = os.path.join(wd, "input")
+    os.makedirs(inp)
+    for j in range(lo, hi):
+        src = job["files"][j]
+        os.symlink(src, os.path.join(inp, "z%06d%s" % (j, os.path.splitext(src)[1].lower())))
+    work = os.path.join(wd, "work")
+    t0 = time.time()
+    rc = _run([CDEEP3M2 + "/runprediction.sh", "--models", ",".join(job["frames"]), "--denoise", "0",
+               "--augspeed", job["augspeed"], "--backend", "ncnn", "--device", worker["device"],
+               "--gpu", worker["gpu"], job["model_path"], inp, work], os.path.join(wd, "run.log"), cwd=CDEEP3M2)
+    if rc != 0 or not os.path.isfile(os.path.join(work, "DONE")):
+        raise RuntimeError("block %d-%d failed (exit %s): %s" % (a, b - 1, rc, (_tail(os.path.join(work, "ERROR"), 3)
+                                                                              + _tail(os.path.join(wd, "run.log"), 8)).strip()))
+    dg = _digits(n)
+    for i in range(a, b):
+        local = i - lo + 1
+        for kind, sub, pre in (("probability", "ensembled", "Segmented_"), ("overlay", "overlay", "overlay_")):
+            if kind not in job["keep"]:
+                continue
+            src = glob.glob(os.path.join(work, sub, "%s%04d.*" % (pre, local)))
+            if not src:
+                raise RuntimeError("block %d-%d: no %s for slice %d" % (a, b - 1, kind, i))
+            d = os.path.join(out, kind)
+            os.makedirs(d, exist_ok=True)
+            ext = os.path.splitext(src[0])[1]
+            name = "%s%0*d%s" % (pre if kind == "overlay" else "Segmented_", dg, i + 1, ext)
+            if kind == "probability":                       # written last-but-atomically: it marks the slice done
+                shutil.copy(src[0], os.path.join(d, ".tmp_" + name))
+                os.replace(os.path.join(d, ".tmp_" + name), os.path.join(d, name))
+            else:
+                shutil.copy(src[0], os.path.join(d, name))
+        if "mask" in job["keep"]:
+            from PIL import Image
+            pr = np.array(Image.open(os.path.join(out, "probability", "Segmented_%0*d.png" % (dg, i + 1))).convert("L"))
+            os.makedirs(os.path.join(out, "mask"), exist_ok=True)
+            Image.fromarray(((pr > job["threshold"] * 255) * 255).astype(np.uint8)).save(
+                os.path.join(out, "mask", "Mask_%0*d.png" % (dg, i + 1)))
+    used = re.findall(r"[Rr]unning prediction with ncnn on ([^\n(]+(?:\([^)]*\))?)",
+                      _tail(os.path.join(work, "logs", "prediction.log"), 400))
+    shutil.rmtree(wd, ignore_errors=True)
+    return {"block": [a, b], "seconds": round(time.time() - t0, 1), "worker": worker["label"],
+            "device_used": used[-1].strip() if used else worker["device"], "finished": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def _run_predict_job(out):
+    import queue
+    import threading
+    job = json.load(open(_job_file(out)))
+    n = job["n"]
+    todo = queue.Queue()
+    for a, b in job["blocks"]:
+        if not _block_done(out, a, b, n):
+            todo.put((a, b))
+    log = os.path.join(out, "blocks.jsonl")
+    lock = threading.Lock()
+    failed = []
+
+    def work(worker):
+        while not os.path.exists(os.path.join(out, "STOP")):
+            try:
+                a, b = todo.get_nowait()
+            except queue.Empty:
+                return
+            with lock:
+                open(os.path.join(out, "running_%05d" % a), "w").write(json.dumps(
+                    {"block": [a, b], "worker": worker["label"], "since": time.time()}))
+            r = None
+            for attempt in range(2):
+                try:
+                    r = _run_block(job, a, b, worker)
+                    break
+                except Exception as e:
+                    err = str(e)
+            with lock:
+                try:
+                    os.remove(os.path.join(out, "running_%05d" % a))
+                except OSError:
+                    pass
+                with open(log, "a") as f:
+                    f.write(json.dumps(r if r else {"block": [a, b], "failed": err[-1500:], "worker": worker["label"],
+                                                    "finished": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+            if not r:
+                failed.append((a, b))
+                return                                       # this device failed twice; leave the rest to others
+
+    ts = [threading.Thread(target=work, args=(w,)) for w in job["workers"]]
+    for k, t in enumerate(ts):
+        t.start()
+        if k + 1 < len(ts):
+            time.sleep(20)                                   # stagger: preprocessing of the first block is CPU-heavy
+    for t in ts:
+        t.join()
+    if all(_block_done(out, a, b, n) for a, b in job["blocks"]):
+        probs = sorted(glob.glob(os.path.join(out, "probability", "Segmented_*.png")))
+        meta = {"name": job["name"], "model": job["model"], "images": job["images"], "source": job["source"],
+                "image_files": [os.path.basename(f) for f in job["files"]],
+                "settings": {k: job[k] for k in ("frames", "augspeed", "device", "precision", "threshold")},
+                "seconds": round(time.time() - time.mktime(time.strptime(job["started"], "%Y-%m-%d %H:%M:%S")), 1),
+                "device_used": ", ".join(sorted(set(w["label"] for w in job["workers"]))), "blocks": len(job["blocks"]),
+                "keep": job["keep"], "count": len(probs)}
+        json.dump(meta, open(os.path.join(out, "prediction.json"), "w"), indent=1)
+        open(os.path.join(out, "FINISHED"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        shutil.rmtree(os.path.join(_scratch(), "predict", job["name"]), ignore_errors=True)
+
+
+def prediction_status(name):
+    """How far a long prediction is: blocks and slices done, speed, time left; the result when finished."""
+    name = _name(name)
+    out = _prediction_folder(name)
+    try:
+        job = json.load(open(_job_file(out)))
+    except (OSError, ValueError):
+        print("## Prediction: %s — finished\n\nThis prediction ran in one go; its results are in `%s`." % (name, out))
+        return {"name": name, "finished": True, "folder": out}
+    n = job["n"]
+    rows = []
+    try:
+        rows = [json.loads(l) for l in open(os.path.join(out, "blocks.jsonl")) if l.strip()]
+    except (OSError, ValueError):
+        pass
+    running = _alive(job.get("pid"), b"--predict-job")
+    finished = os.path.exists(os.path.join(out, "FINISHED"))
+    stopped = os.path.exists(os.path.join(out, "STOP"))
+    done_blocks = [(a, b) for a, b in job["blocks"] if _block_done(out, a, b, n)]
+    slices = len(glob.glob(os.path.join(out, "probability", "Segmented_*.png")))
+    fails = [r for r in rows if r.get("failed") and tuple(r["block"]) not in set(map(tuple, done_blocks))]
+    state = ("finished" if finished else "running" if running else "stopped" if stopped
+             else "not running (interrupted or failed)")
+    print("## Prediction status: %s — %s\n" % (name, state))
+    print("| | |\n|---|---|")
+    print("| Slices done | %d of %d |" % (slices, n))
+    print("| Blocks done | %d of %d |" % (len(done_blocks), len(job["blocks"])))
+    print("| Runs on | %s |" % ", ".join(w["label"] for w in job["workers"]))
+    ok = [r for r in rows if not r.get("failed")]
+    if ok:
+        per = sum(r["seconds"] for r in ok) / sum(r["block"][1] - r["block"][0] for r in ok)
+        print("| Speed | %s per slice on one %s |" % (_fmt_time(per), "GPU" if job["workers"][0]["device"] != "cpu" else "run"))
+    else:
+        per = job["estimated_seconds"] * len(job["workers"]) / max(1, n)
+    spent = 0.0
+    for f in sorted(glob.glob(os.path.join(out, "running_*"))):
+        try:
+            r = json.load(open(f))
+            # work already done on blocks under way, capped at what those blocks should take
+            spent += min(time.time() - r["since"], 0.9 * per * (r["block"][1] - r["block"][0]))
+            if running:
+                print("| Now | slices %d–%d on %s, for %s |" % (r["block"][0], r["block"][1] - 1, r["worker"],
+                                                              _fmt_time(time.time() - r["since"])))
+        except (OSError, ValueError):
+            pass
+    if running:
+        left = max(0.0, (n - slices) * per - spent) / len(job["workers"])
+        print("| Time left | about %s%s |" % (_fmt_time(left), "" if ok else " (estimate; measured after the first block)"))
+    print("| %s | `%s`, %s (%.1f GB free) |" % ("Results" if finished else "Results so far", _short_path(out),
+                                                _size(_du(out)), _free_gb(out)))
+    for r in fails[-3:]:
+        print("\nBlock %d–%d failed on %s: %s" % (r["block"][0], r["block"][1] - 1, r["worker"], r["failed"][-400:]))
+    if not running and not finished:
+        print("\nThe same request that started it continues with the blocks still missing.")
+    if finished:
+        print("\nPrediction name: `%s`. Probability maps in `%s/probability`%s." % (
+            name, _short_path(out), ", masks in `%s/mask`" % _short_path(out) if "mask" in job["keep"] else ""))
+    return {"name": name, "finished": finished, "running": running, "slices_done": slices, "slices": n, "folder": out}
+
+
+def stop_prediction(name):
+    """Stop a long prediction. Finished blocks are kept; the same request continues later."""
+    name = _name(name)
+    out = _prediction_folder(name)
+    job = json.load(open(_job_file(out)))
+    open(os.path.join(out, "STOP"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S"))
+    if _alive(job.get("pid"), b"--predict-job"):
+        try:
+            os.killpg(job["pid"], signal.SIGTERM)
+        except OSError:
+            pass
+        for _ in range(30):
+            if not _alive(job.get("pid"), b"--predict-job"):
+                break
+            time.sleep(1)
+    for f in glob.glob(os.path.join(out, "running_*")):
+        os.remove(f)
+    return prediction_status(name)
 
 
 # ----------------------------------------------------------------------------- evaluation and figures
@@ -784,7 +1625,7 @@ def compare(predictions, labels, threshold=None):
     fig.savefig(path, dpi=110)
     plt.close(fig)
     shown = _for_display(path)
-    print("\nChart (embed this path): `%s`" % shown)
+    print("\nChart saved: `%s`" % shown)
     return {"predictions": res, "figure": shown}
 
 
@@ -793,8 +1634,27 @@ def _scores(tp, fp, fn):
             "precision": tp / max(1, tp + fp), "recall": tp / max(1, tp + fn)}
 
 
-def show(prediction, labels=None, n=3, threshold=None, filename=None):
-    """Figure of the first n images: image, probability, mask, and with labels the expert label and an
+def _pick_slices(names, slices):
+    """Positions of the requested slices. When every image name ends in a number (slice.005.tif from a volume),
+    the numbers are those; otherwise slices count from 1 in sorted order."""
+    want = _slice_list(slices, 10 ** 9) if not isinstance(slices, (list, tuple)) else [int(k) for k in slices]
+    nums = [re.findall(r"(\d+)", os.path.splitext(os.path.basename(f))[0]) for f in names]
+    if all(nums) and len(set(int(x[-1]) for x in nums)) == len(nums):
+        where = {int(x[-1]): i for i, x in enumerate(nums)}
+        missing = [k for k in want if k not in where]
+        if missing:
+            raise ValueError("no slice %s in this result; it has slices %s" % (
+                ", ".join(map(str, missing)), _ranges(sorted(where))))
+        return [where[k] for k in want], "slice numbers of the volume"
+    bad = [k for k in want if not 1 <= k <= len(names)]
+    if bad:
+        raise ValueError("slices are counted 1..%d here; got %s" % (len(names), bad))
+    return [k - 1 for k in want], "positions counted from 1"
+
+
+def show(prediction, labels=None, n=3, threshold=None, filename=None, slices=None):
+    """Figure of the first n images, or of the given slices (slices=[1, 5] or "10-12": a volume's slice numbers,
+    else positions counted from 1): image, probability, mask, and with labels the expert label and an
     agreement map (green both, red predicted only, blue label only). Returns the PNG path."""
     import matplotlib
     matplotlib.use("Agg")
@@ -806,8 +1666,12 @@ def show(prediction, labels=None, n=3, threshold=None, filename=None):
     d = _prediction_folder(prediction)
     meta = json.load(open(os.path.join(d, "prediction.json")))
     imgs = _images(meta["images"])
-    probs = sorted(glob.glob(os.path.join(d, "probability", "Segmented_*.png")))[:n]
-    labs = _check_folder(labels, "labels")[:n] if labels else None
+    allp = sorted(glob.glob(os.path.join(d, "probability", "Segmented_*.png")))
+    alll = _check_folder(labels, "labels") if labels else None
+    idx = _pick_slices(imgs, slices)[0] if slices is not None else list(range(min(n, len(allp))))
+    probs = [allp[i] for i in idx]
+    imgs = [imgs[i] for i in idx]
+    labs = [alll[i] for i in idx] if alll else None
     cols = ["Image", "Probability", "Mask (p > %s)" % t] + (["Expert label", "Agreement"] if labs else [])
     fig, axes = plt.subplots(len(probs), len(cols), figsize=(3.2 * len(cols), 3.3 * len(probs)), squeeze=False)
     for i, p in enumerate(probs):
@@ -838,7 +1702,7 @@ def show(prediction, labels=None, n=3, threshold=None, filename=None):
     fig.savefig(path, dpi=110)
     plt.close(fig)
     shown = _for_display(path)
-    print("Figure (embed this path): `%s`" % shown)
+    print("Figure saved: `%s`" % shown)
     return shown
 
 
@@ -889,7 +1753,7 @@ def _run_dir(name):
     return os.path.join(_scratch(), "runs", name)
 
 
-def _alive(pid):
+def _alive(pid, marker=b"train.sh"):
     """True while the training launcher runs. A finished child of this process stays a zombie until it is
     reaped, so reap it when it is ours; otherwise read its state, and check it is still our train.sh
     (after a pod restart the number can belong to another process)."""
@@ -905,7 +1769,7 @@ def _alive(pid):
     try:
         if open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
             return False
-        return b"train.sh" in open("/proc/%d/cmdline" % pid, "rb").read()
+        return marker in open("/proc/%d/cmdline" % pid, "rb").read()
     except (OSError, IndexError):
         return False
 
@@ -977,6 +1841,7 @@ def train(model, training_data, name=None, start=False, **overrides):
     json.dump(info, open(os.path.join(rd, "run.json"), "w"), indent=1)
     print("\nStarted in the background (process %d). Run name: `%s`. It keeps running between questions; "
           "ask how the training is going at any time." % (p.pid, name))
+    print(BACKGROUND_NOTE)
     return {"name": name, "started": True, "pid": p.pid, "folder": rd}
 
 
@@ -1035,7 +1900,7 @@ def training_status(name, plot=True):
         plt.savefig(fig, dpi=110)
         plt.close()
         fig = _for_display(fig)
-        print("\nLoss curve (embed this path): `%s`" % fig)
+        print("\nLoss curve saved: `%s`" % fig)
     return {"name": name, "state": state, "networks": frames_out, "loss_figure": fig}
 
 
@@ -1063,7 +1928,8 @@ def _areas():
             ("prediction", "prediction", os.path.join(_workspace(), "predictions"), True),
             ("pretrained", "downloaded pretrained model", _zoo_dir(), False),
             ("run", "training run", os.path.join(_scratch(), "runs"), False),
-            ("training_data", "training data", os.path.join(_scratch(), "training_data"), False)]
+            ("training_data", "training data", os.path.join(_scratch(), "training_data"), False),
+            ("prepared", "prepared images", _prepared_dir(), False)]
 
 
 def _du(path):
@@ -1152,6 +2018,22 @@ def delete(names, kind=None, confirm=False):
             if _alive(pid):
                 problems.append("`%s` is still training; stop it first" % i["name"])
                 found.remove(i)
+        if i["kind"] == "prediction":
+            try:
+                pid = json.load(open(_job_file(i["path"]))).get("pid")
+            except (OSError, ValueError):
+                pid = None
+            if _alive(pid, b"--predict-job"):
+                problems.append("`%s` is still running; stop it first" % i["name"])
+                found.remove(i)
+        if i["kind"] == "prepared":
+            try:
+                pid = json.load(open(os.path.join(i["path"], "prepared.json"))).get("pid")
+            except (OSError, ValueError):
+                pid = None
+            if _alive(pid, b"--prepare-job"):
+                problems.append("`%s` is still being prepared; wait for it to finish" % i["name"])
+                found.remove(i)
     print("## Delete\n")
     if found:
         print("| What | Name | Size | Where |\n|---|---|---|---|")
@@ -1225,3 +2107,13 @@ def finish_training(name, model_name=None):
     print("\nNew model `%s` (networks: %s) saved in `%s`; it can now segment images." % (model_name, ", ".join(done), md))
     _saved_line(md)
     return {"model": model_name, "folder": md, "frames": done}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--prepare-job", "--predict-job"):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import cdeep3m_lib as _lib                     # workers import the module by name
+        if sys.argv[1] == "--prepare-job":
+            _lib._run_prepare_job(sys.argv[2])
+        else:
+            _lib._run_predict_job(sys.argv[2])

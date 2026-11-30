@@ -59,6 +59,15 @@ ZOO_PAGE = [
 ]
 
 
+# What was learned by using a model, beyond the zoo page: the pixel size it works at and whether it expects
+# enhanced images (CDeep3M's contrast stretch + denoising). Merged into the catalog entry as "input".
+MEASURED = {
+    50692: {"pixel_nm": 18, "enhance": True,
+            "note": "trained on images shrunk about 5x and enhanced; 3.6 nm SBEM data worked after a 5x shrink to 18 nm",
+            "source": "https://github.com/CRBS/CDeep3m-anywhere/blob/main/docs/meetings/FULL_SIZE_PREDICTION_TEST.md"},
+}
+
+
 def _range(session, url, lo, hi, tries=6):
     """Bytes lo..hi; the server closes kept-alive connections now and then, so retry on a new one."""
     for k in range(tries):
@@ -134,6 +143,8 @@ def main():
             "doi": doi, "url": url, "bytes": total, "networks": nets,
             "files_in_archive": len(mem) if mem is not None else None,
         })
+        if cid in MEASURED:
+            models[-1]["input"] = MEASURED[cid]
         print("%-6s %-32s %8s MB  networks %-15s  (%d files, %.0f s)" % (
             cid, key, "%.0f" % (total / 1e6) if total else "?", ",".join(nets) or "?",
             len(mem or []), time.time() - t0), flush=True)

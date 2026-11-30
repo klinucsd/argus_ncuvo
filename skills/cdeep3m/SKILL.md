@@ -1,6 +1,6 @@
 ---
 name: cdeep3m
-description: Segment electron microscopy images with CDeep3M deep learning — mitochondria, membranes, synapses, synaptic vesicles. 13 pretrained models from the CDeep3M model zoo (by name or CIL model ID), which model fits which data (pixel size, imaging), images from a folder or a Cell Image Library record; fine-tune or train on labelled slices (GPU or CPU, in the background), track training, evaluate against expert labels (Dice, IoU), compare, show segmentations. Settings such as networks, speed, threshold and learning rate can be changed per run or per project. See storage use, delete saved models and predictions.
+description: Segment electron microscopy images with CDeep3M deep learning — mitochondria, membranes, synapses, synaptic vesicles. 13 pretrained model-zoo models (by name or CIL ID) and which fits which data; images from a folder, a Cell Image Library record or an MRC volume (file or web link, read slice by slice); prepare images for a model (8-bit, shrink, enhance); fine-tune or train (GPU or CPU, in the background), track training, evaluate (Dice, IoU), compare, show segmentations; per-run or project settings; storage use and deleting.
 ---
 
 # CDeep3M segmentation
@@ -38,10 +38,13 @@ Use the user's words for files and folders; when they give none, the sample data
 | know which models exist | `cd.models(target=..., imaging=...)` (both optional) |
 | know which model suits some images | `cd.suggest_models(images, target=..., pixel_nm=..., imaging=...)` |
 | try the sample data | `cd.sample_data()` |
-| segment images | `cd.predict(images, model=..., name=...)` |
+| make images fit a model: 8-bit, shrunk to the model's pixel size, enhanced when it expects that; also MRC volumes (a file or a web link) | `cd.prepare_images(source, model=..., slices="0-7", name=...)`: shrink and enhance are chosen for the model (`shrink=`, `enhance=`, `pixel_nm=` set them when the user gives them); longer than 15 minutes it shows a plan, and `start=True` starts it |
+| follow a preparation | `cd.prepare_status(name)` |
+| segment images | `cd.predict(images, model=..., name=...)`; a prediction longer than 15 minutes shows a plan, and `start=True` starts it in the background (`gpus=` how many GPUs, `keep=` which results, `to=` another folder) |
+| follow a long prediction / stop it | `cd.prediction_status(name)` / `cd.stop_prediction(name)` |
 | score a segmentation against expert labels | `cd.evaluate(prediction, labels)` |
 | compare two or more models or settings on the same images | `cd.compare([prediction1, prediction2, ...], labels)` (first = reference) → embed the chart |
-| see a segmentation | `cd.show(prediction, labels=...)` → embed the returned PNG with `![...](path)` |
+| see a segmentation | `cd.show(prediction, labels=..., slices=[1, 5])` (`slices` optional: a volume's slice numbers, otherwise positions from 1; default the first 3) → embed the returned PNG with `![...](path)` |
 | prepare labelled slices for training | `cd.prepare_training(images, labels, name=...)` |
 | train or fine-tune | `cd.train(model, training_data, name=...)` first (plan only), then the same call with `start=True` |
 | follow training | `cd.training_status(name)` → embed the loss curve |
@@ -52,25 +55,29 @@ Use the user's words for files and folders; when they give none, the sample data
 
 Wherever a function takes a prediction, training data, run or model, pass either its name or what the
 earlier function returned. A pretrained model can also be given by its CIL model ID (e.g. `50689`).
-`images` can be a folder, one image, or a Cell Image Library record ID (e.g. `11923`), whose images are
-fetched for you; to find records, use the `cil` skill. `model=None` in `train` trains from scratch (learning rate 0.01 unless the user sets one);
+`images` can be a folder, one image, prepared images by name, or a Cell Image Library record ID (e.g. `11923`),
+whose images are fetched for you; to find records, use the `cil` skill. `model=None` in `train` trains from scratch (learning rate 0.01 unless the user sets one);
 otherwise it fine-tunes the given model, the usual and much faster way.
 
 ## Rules
 
 1. **Training needs the user's go-ahead.** Call `train(...)` without `start=True` first, show the plan
    (settings and estimated time) and ask whether to start. Start only after the user agrees, in a
-   later request, with exactly the settings shown. The same for predicting more than a few hundred
-   images: say how long it will take before running it.
-2. **Training runs in the background.** `train(..., start=True)` returns at once. Do not wait or poll
-   in a loop; report `training_status` when the user asks.
+   later request, with exactly the settings shown. The same for a preparation or a prediction longer than
+   15 minutes: `prepare_images` and `predict` then show the plan (time, and for predictions blocks, GPUs and
+   space for the results), and `start=True` follows after the user agrees. Shorter ones simply run.
+2. **Training, large preparations and long predictions run in the background.** With `start=True`,
+   `train`, `prepare_images` and `predict` return at once, and the answer ends there: never wait, sleep or
+   check again in the same answer. Report `training_status`, `prepare_status` or `prediction_status`
+   when the user asks. Running the same request again continues a stopped one where it stopped.
 3. **Settings are named, not invented.** Use only the settings `cd.settings()` lists. When the user
    asks to change something, pass the matching setting; if nothing matches, say so.
 4. **Pairing for scores:** `evaluate` and `show` pair predictions and labels in sorted file order.
    Make sure the label folder holds the labels of the same images, in the same order.
 5. **Model fit:** pretrained models are trained on one pixel size. When the pixel size of the images is
-   known (a CIL record, or the user says it), the report states the fit; pass it on to the user.
-6. Pretrained models, training data and training runs live in the temporary folder `/tmp/cdeep3m`
+   known (a CIL record, prepared images of a volume that records it, or the user says it), the report
+   states the fit; pass it on to the user.
+6. Pretrained models, prepared images, training data and training runs live in the temporary folder `/tmp/cdeep3m`
    (large; lost when the pod stops). Own trained models (from `finish_training`), predictions and
    settings are kept in the project folder `cdeep3m/` next to the notebook. When a pod restart has
    cleared a run, prepare the data and start it again.

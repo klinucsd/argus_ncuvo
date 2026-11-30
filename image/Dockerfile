@@ -21,7 +21,7 @@ ARG ARGUS_IMAGE=kaiucsd/argus-dev:v1.5.11-rc6
 # ---------- stage 1: ncnn tools, CDeep3M2 and CDeep3M-anywhere sources, caffe.proto ----------
 FROM ubuntu:24.04 AS builder
 ARG NCNN_TAG=20261020
-ARG CDEEP3M_ANYWHERE_COMMIT=475277e
+ARG CDEEP3M_ANYWHERE_COMMIT=71dbb94
 ARG JOBS=8
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -69,6 +69,8 @@ RUN pip install --no-cache-dir "jupyterlab==4.2.4" "notebook==7.2.2" \
         ncnn numpy h5py pillow opencv-python-headless scikit-image joblib imageio \
         matplotlib pandas pyyaml requests protobuf \
     && pip install --no-cache-dir --index-url ${TORCH_INDEX} ${TORCH_SPEC}
+# PyWavelets: noise estimate for the image enhancement in tools/prepare_for_model.py (as in Willy's Dockerfile)
+RUN pip install --no-cache-dir PyWavelets
 
 USER root
 COPY --from=builder /opt/ncnn_build /opt/ncnn_build
@@ -86,7 +88,7 @@ RUN cd /opt/cdeep3m2 \
     && patch -p1 < /opt/cdeep3m-anywhere/patches/cdeep3m2-67d6308-device-backend.patch \
     && cp /opt/cdeep3m-anywhere/ncnn/ncnn_predict.py . \
     && sed -i '1s|^#!.*python.*$|#!/usr/bin/env python3|' $(find . -name '*.py') \
-    && chmod +x *.sh *.py /opt/cdeep3m-anywhere/ncnn/*.sh /opt/cdeep3m-anywhere/tools/*.sh \
+    && chmod +x *.sh *.py /opt/cdeep3m-anywhere/ncnn/*.sh /opt/cdeep3m-anywhere/tools/*.sh /opt/cdeep3m-anywhere/tools/*.py \
         /opt/cdeep3m-anywhere/singularity/gpu_check.sh /opt/argus-ncuvo/pod_test.sh \
     && chmod -R a+rX /opt/cdeep3m2 /opt/cdeep3m-anywhere /opt/argus-ncuvo /opt/ncnn_build /opt/caffe.proto
 

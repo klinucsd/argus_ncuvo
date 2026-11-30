@@ -133,7 +133,13 @@
     "3fm",
     "5fm"
    ],
-   "files_in_archive": 44
+   "files_in_archive": 44,
+   "input": {
+    "pixel_nm": 18,
+    "enhance": true,
+    "note": "trained on images shrunk about 5x and enhanced; 3.6 nm SBEM data worked after a 5x shrink to 18 nm",
+    "source": "https://github.com/CRBS/CDeep3m-anywhere/blob/main/docs/meetings/FULL_SIZE_PREDICTION_TEST.md"
+   }
   },
   {
    "id": 50687,
