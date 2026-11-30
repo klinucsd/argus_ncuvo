@@ -149,3 +149,33 @@ Published with these fixes (`cil` v4, commit 2f805ab), on `kaiucsd/argus-dev:v1.
 |---|---|---|
 | `kaiucsd/argus-ncuvo:0.4.3-cpu` | 5.12 GB | `sha256:c889f12f892b96e768953f808418909552125788b0f3509906fde7d2bf2024ce` |
 | `kaiucsd/argus-ncuvo:0.4.3-cu118` | 9.81 GB | `sha256:f32529e4c7e500e5e9e4b0412665f275a7968a4347315cefa1167c2f51337c70` |
+
+## Large volume from a link, NRP CPU pod (4 CPUs), 2026-11-30
+
+`notebooks/large_volume_segmentation.ipynb` (saved with its outputs, run on `0.4.5-cpu`): slices 0–7 of
+a 3View SBEM volume on cildata (16051 × 16046 × 255, int16, 3.6 nm, 131 GB), read slice by slice over
+HTTP, prepared for model 50692 and segmented in blocks of 2 slices in the background.
+
+| Step | Result |
+|---|---|
+| Prepare slices 0–7 for the model | Shrink 5 and enhance chosen from the model; 8 slices of 3210 × 3209 at 18 nm in 2 min (4 at once); identical to CDeep3M-anywhere's `prepare_for_model.py` on the same slice |
+| Segment with 1fm, augspeed 10, blocks of 2 | Plan only (16 min, 4 blocks, about 45 MB); nothing started |
+| Start it | Started in the background; the answer ended there |
+| How far is it? | 1 of 4 blocks, 3 min per slice measured |
+| Stop it, start it again | Stopped; the restart skipped the finished block |
+| How far is it? | Finished, 8 of 8 slices, 34 MB |
+| Show slices 1 and 5 | Image, probability and mask for `slice.001` and `slice.005`, in 4 tool calls |
+
+An earlier run on `0.4.4-cpu` led to the fixes in `0.4.5`: a time-based 15-minute threshold for
+preparation, ending the answer after a background start, `prepare_images(model=...)`, short links and
+paths in tables, and `show(slices=...)`. After this run (`cdeep3m` v12): the status's time left counts
+time already spent on running blocks, and saved figures print as "Figure saved:" rather than an
+instruction to the agent. Results of separate blocks are pixel-identical to one run (build machine,
+CPU). Not yet tested: two GPUs at once (one block per Vulkan GPU), and preparing all 255 slices.
+
+Published with `cdeep3m` v12 (commit bd4daf1), on `kaiucsd/argus-dev:v1.5.11-rc6`, CDeep3M-anywhere `71dbb94`:
+
+| Tag | Size | Digest |
+|---|---|---|
+| `kaiucsd/argus-ncuvo:0.4.6-cpu` | 5.13 GB | `sha256:ecb3c2af0828b86ad18a526d63899aa3cf6d8d90b6c39be8e19d14aa6ef9db44` |
+| `kaiucsd/argus-ncuvo:0.4.6-cu118` | 9.82 GB | `sha256:738f202a4c4c56d58f048086017fc4585dd5e20712350f222da23a404e0f4d17` |
