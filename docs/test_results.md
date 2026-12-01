@@ -205,3 +205,10 @@ around the model. v13 estimates time as a fixed part per network plus a part per
 the two runs (50 s and 31 s per 10.3-Mpixel slice). Not yet tested: two GPUs at once, all 255 slices,
 and continuing on a fresh pod.
 
+
+Published with `cdeep3m` v13 (commit 6aa5f01), on `kaiucsd/argus-dev:v1.5.11-rc6`, CDeep3M-anywhere `71dbb94`:
+
+| Tag | Size | Digest |
+|---|---|---|
+| `kaiucsd/argus-ncuvo:0.4.7-cpu` | 5.13 GB | `sha256:90c3645ca5749caebf11dd41323371929cfe3103b7ad31d8c023d1b33f58236c` |
+| `kaiucsd/argus-ncuvo:0.4.7-cu118` | 9.82 GB | `sha256:62df719a9053c18fd72bb95869937ad79d7fe7283060d663510a3ab4139510f0` |
