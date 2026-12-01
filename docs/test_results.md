@@ -152,7 +152,8 @@ Published with these fixes (`cil` v4, commit 2f805ab), on `kaiucsd/argus-dev:v1.
 
 ## Large volume from a link, NRP CPU pod (4 CPUs), 2026-11-30
 
-`notebooks/large_volume_segmentation.ipynb` (saved with its outputs, run on `0.4.5-cpu`): slices 0–7 of
+`notebooks/large_volume_segmentation.ipynb` as of commit 4bd8f97 (saved with its outputs, run on
+`0.4.5-cpu`; the notebook now holds the GPU run below): slices 0–7 of
 a 3View SBEM volume on cildata (16051 × 16046 × 255, int16, 3.6 nm, 131 GB), read slice by slice over
 HTTP, prepared for model 50692 and segmented in blocks of 2 slices in the background.
 
@@ -179,3 +180,28 @@ Published with `cdeep3m` v12 (commit bd4daf1), on `kaiucsd/argus-dev:v1.5.11-rc6
 |---|---|---|
 | `kaiucsd/argus-ncuvo:0.4.6-cpu` | 5.13 GB | `sha256:ecb3c2af0828b86ad18a526d63899aa3cf6d8d90b6c39be8e19d14aa6ef9db44` |
 | `kaiucsd/argus-ncuvo:0.4.6-cu118` | 9.82 GB | `sha256:738f202a4c4c56d58f048086017fc4585dd5e20712350f222da23a404e0f4d17` |
+
+## Large volume from a link, NRP GPU pod (RTX 3090), 2026-12-01
+
+`notebooks/large_volume_segmentation.ipynb` (saved with its outputs, run on `0.4.6-cu118` with the
+`cdeep3m` v13 skill copied in): slices 0–31 of the same volume, segmented with 1fm at full quality
+(augspeed 1, 8 variants) in blocks of 4 slices.
+
+| Step | Result |
+|---|---|
+| Prepare slices 0–31 for the model | 32 slices in 10 min, 36 s per slice with 2 at once |
+| Segment with 1fm, blocks of 4 | Plan only (34 min, 8 blocks, one RTX 3090); nothing started |
+| Start it | Started in the background |
+| How far is it? | 2 of 8 blocks, 51 s per slice, 17 min left |
+| Stop it, start it again | Stopped after 3 blocks; the restart skipped them |
+| How far is it? | Finished, 32 of 32 slices, 50 s per slice (about 27 min), 121 MB |
+| Show slices 1 and 5 | Image, probability and mask for `slice.001` and `slice.005` |
+
+Found on this pod: the node mounts `/etc/vulkan/icd.d/nvidia_icd.json` and the image ships
+`/usr/share/vulkan/icd.d/nvidia_icd.json`, so Vulkan listed the one GPU twice. `cdeep3m` v13 points
+Vulkan at the mounted file when both exist; the plan then showed one GPU. An earlier run at augspeed
+10 (1 variant) took 31 s per slice against an estimate of 8 s: most of the time on a GPU is CPU work
+around the model. v13 estimates time as a fixed part per network plus a part per variant, fitted to
+the two runs (50 s and 31 s per 10.3-Mpixel slice). Not yet tested: two GPUs at once, all 255 slices,
+and continuing on a fresh pod.
+

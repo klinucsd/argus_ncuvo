@@ -40,11 +40,26 @@ import urllib.request
 
 import numpy as np
 
-LIB_VERSION = 12
+LIB_VERSION = 13
 CDEEP3M2 = os.environ.get("CDEEP3M2", "/opt/cdeep3m2")
 ANYWHERE = os.environ.get("CDEEP3M_ANYWHERE", "/opt/cdeep3m-anywhere")
 FRAMES = ("1fm", "3fm", "5fm")
 IMAGE_EXT = (".png", ".tif", ".tiff")
+
+
+def _one_vulkan_icd():
+    """Use one NVIDIA Vulkan driver file. The image ships /usr/share/vulkan/icd.d/nvidia_icd.json for GPU
+    setups that do not mount one; newer ones also mount /etc/vulkan/icd.d/nvidia_icd.json, and with both,
+    Vulkan lists every GPU twice (one block worker per GPU would then put two on one card). Inherited by
+    every process started from here."""
+    if os.environ.get("VK_ICD_FILENAMES") or os.environ.get("VK_DRIVER_FILES"):
+        return
+    mounted, shipped = "/etc/vulkan/icd.d/nvidia_icd.json", "/usr/share/vulkan/icd.d/nvidia_icd.json"
+    if os.path.isfile(mounted) and os.path.isfile(shipped):
+        os.environ["VK_ICD_FILENAMES"] = os.environ["VK_DRIVER_FILES"] = mounted
+
+
+_one_vulkan_icd()
 
 # Pretrained models: the CDeep3M model zoo (https://cdeep3m.crbs.ucsd.edu/home/pre_trained_models), as a
 # catalog shipped with this skill (cdeep3m_models.json, built by tools/build_model_catalog.py). Each
@@ -1159,8 +1174,10 @@ def _prediction_folder(prediction):
 # block that finished is never redone: after a stop or a pod restart the same request continues with the
 # blocks still missing. With several GPUs, one block runs per GPU at a time. 3fm and 5fm look at
 # neighbouring slices, so their blocks read 2 extra slices on each side and keep only their own.
-SEC_PER_MPIXEL_VARIANT = {"gpu": 0.78, "cpu": 11.8}   # measured: Tesla P100 (Willy, 0.5 s per tile and variant);
-                                                      # CPU pod, 740 s for one 7.8-Mpixel image with 1fm (8 variants)
+# Seconds per Mpixel of one slice: (once per network, per variant). The fixed part is the CPU work around
+# the model (reading, tiling, merging, writing). Measured: RTX 3090 pod, 10.3-Mpixel slices, 1fm, 50 s with
+# 8 variants and 31 s with 1; CPU pod, 740 s for one 7.8-Mpixel image with 1fm (8 variants).
+SEC_PER_MPIXEL = {"gpu": (2.75, 0.26), "cpu": (0.0, 11.8)}
 BYTES_PER_PIXEL = {"probability": 0.5, "mask": 0.05, "overlay": 2.0}   # rough PNG sizes, for the space check
 KEEP_ALL = ("probability", "mask", "overlay")
 
@@ -1202,7 +1219,8 @@ def _predict_estimate(files, s, workers):
     with Image.open(files[0]) as im:
         mpx = im.size[0] * im.size[1] / 1e6
     kind = "cpu" if workers[0]["device"] == "cpu" else "gpu"
-    per_slice = mpx * sum(_variants(f, s["augspeed"]) for f in s["frames"]) * SEC_PER_MPIXEL_VARIANT[kind]
+    fixed, per_variant = SEC_PER_MPIXEL[kind]
+    per_slice = mpx * sum(fixed + per_variant * _variants(f, s["augspeed"]) for f in s["frames"])
     return per_slice * len(files) / len(workers), mpx
 
 
