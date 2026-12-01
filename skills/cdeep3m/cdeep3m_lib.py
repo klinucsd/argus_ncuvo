@@ -40,7 +40,7 @@ import urllib.request
 
 import numpy as np
 
-LIB_VERSION = 13
+LIB_VERSION = 14
 CDEEP3M2 = os.environ.get("CDEEP3M2", "/opt/cdeep3m2")
 ANYWHERE = os.environ.get("CDEEP3M_ANYWHERE", "/opt/cdeep3m-anywhere")
 FRAMES = ("1fm", "3fm", "5fm")
@@ -1264,6 +1264,20 @@ def _predict_long(images, files, model, name, s, source, px, imaging, start, gpu
         job = json.load(open(_job_file(out)))
     except (OSError, ValueError):
         pass
+    running = bool(job and _alive(job.get("pid"), b"--predict-job"))
+    if job and not running and (job["model"] != model or job["frames"] != s["frames"]
+                                or int(job["augspeed"]) != int(s["augspeed"]) or job["n"] != n
+                                or job["images"] != os.path.abspath(images)):
+        raise ValueError("a prediction named %r already exists with other images or settings; choose another name" % name)
+    left = [(a, b) for a, b in blocks if not (job and _block_done(out, a, b, n))]
+    done = len(blocks) - len(left)
+    if not left and not running:
+        print("## Prediction: %s — already finished\n" % name)
+        print("All %d blocks of this prediction are already finished, so there is nothing to run. Results: `%s`."
+              % (len(blocks), _short_path(out)))
+        print("To run it again, delete it first or choose another name.")
+        return {"name": name, "started": False, "finished": True, "folder": out}
+    est_all, est = est, est * sum(b - a for a, b in left) / n
     print("## Prediction%s: %s\n" % (": plan" if not start else "", name))
     print("**Settings used**\n")
     print(_settings_table(dict(s, model=model, images=source), ["model", "images", "frames", "augspeed", "device",
@@ -1277,16 +1291,13 @@ def _predict_long(images, files, model, name, s, source, px, imaging, start, gpu
     print("| Blocks | %d of up to %d slices%s, one per %s at a time; finished blocks are kept |" % (
         len(blocks), blocks[0][1] - blocks[0][0], " (each also reads %d neighbouring slices on each side)" % ctx if ctx else "",
         "GPU" if workers[0]["device"] != "cpu" else "run"))
-    print("| Estimated time | about %s |" % _fmt_time(est))
+    print("| Estimated time | about %s |" % (_fmt_time(est) if not done else "%s for the %d blocks left (about %s for all)"
+                                              % (_fmt_time(est), len(left), _fmt_time(est_all))))
     print("| Results | `%s`: %s, about %s |" % (_short_path(out), ", ".join(keep), _size(need)))
     print("| Space there | %.1f GB free |" % (free / 1e9))
-    if job and _alive(job.get("pid"), b"--predict-job"):
+    if running:
         print("\nThis prediction is already running (process %s); ask how far it is at any time." % job["pid"])
         return {"name": name, "running": True}
-    if job and (job["model"] != model or job["frames"] != s["frames"] or int(job["augspeed"]) != int(s["augspeed"])
-                or job["n"] != n or job["images"] != os.path.abspath(images)):
-        raise ValueError("a prediction named %r already exists with other images or settings; choose another name" % name)
-    done = sum(1 for a, b in blocks if job and _block_done(out, a, b, n))
     if done:
         print("\n%d of the %d blocks %s already finished and %s skipped." % (done, len(blocks), *(("is", "is") if done == 1 else ("are", "are"))))
     if need - have > free * 0.95:
@@ -1303,7 +1314,7 @@ def _predict_long(images, files, model, name, s, source, px, imaging, start, gpu
            "source": source, "files": [os.path.abspath(f) for f in files], "n": n, "frames": s["frames"],
            "augspeed": s["augspeed"], "device": s["device"], "precision": s["precision"], "threshold": s["threshold"],
            "keep": list(keep), "workers": workers, "blocks": blocks, "context": ctx, "out": out,
-           "estimated_seconds": round(est), "started": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": None,
+           "estimated_seconds": round(est_all), "started": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": None,
            "pixel_nm": px}
     for f in ("FINISHED", "STOP"):
         if os.path.exists(os.path.join(out, f)):
