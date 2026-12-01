@@ -212,3 +212,12 @@ Published with `cdeep3m` v13 (commit 6aa5f01), on `kaiucsd/argus-dev:v1.5.11-rc6
 |---|---|---|
 | `kaiucsd/argus-ncuvo:0.4.7-cpu` | 5.13 GB | `sha256:90c3645ca5749caebf11dd41323371929cfe3103b7ad31d8c023d1b33f58236c` |
 | `kaiucsd/argus-ncuvo:0.4.7-cu118` | 9.82 GB | `sha256:62df719a9053c18fd72bb95869937ad79d7fe7283060d663510a3ab4139510f0` |
+
+After the 0.4.7 run on an RTX 2080 Ti pod, where asking again for the finished `membranes_full_quality`
+showed a full plan and the agent reported a start: `cdeep3m` v14 (commit 1b7afbf) reports a finished
+prediction as finished, and with some blocks done estimates only the blocks left.
+
+| Tag | Size | Digest |
+|---|---|---|
+| `kaiucsd/argus-ncuvo:0.4.8-cpu` | 5.13 GB | `sha256:189435e5dd515cf635dc92f8787670da24626ecf43bbe67e210b864bbb00eb4d` |
+| `kaiucsd/argus-ncuvo:0.4.8-cu118` | 9.82 GB | `sha256:4cd5516caa40f73476724ca638b3584157ce2d073bff63b45d4a2800c3579238` |
